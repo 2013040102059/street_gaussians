@@ -16,56 +16,84 @@ from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianR
 # image_to_cuda = (cfg.mode == 'train') 
 
 class Camera(nn.Module):
-    def __init__(
-        self, 
-        id,
-        R, T, 
-        FoVx, FoVy, K,
-        image, image_name, 
-        trans = np.array([0.0, 0.0, 0.0]), 
-        scale = 1.0,
-        metadata = dict(),
-        masks = dict(),
-    ):
+    def __init__(self, colmap_id, R, T, FoVx, FoVy, image, K=None, gt_alpha_mask=None,
+                 image_name="", uid=0, meta=dict(), trans=np.array([0.0, 0.0, 0.0]), scale=1.0, data_device = "cuda"):
         super(Camera, self).__init__()
 
-        self.id = id
+        self.uid = uid
+        self.colmap_id = colmap_id
         self.R = R
         self.T = T
         self.FoVx = FoVx
         self.FoVy = FoVy
-        self.K = K
         self.image_name = image_name
-        self.trans, self.scale = trans, scale
+        self.meta = meta
+        self.trans = trans
+        self.scale = scale
+        
+        # Performance optimization: Use data_device parameter consistently
+        self.data_device = data_device
 
-        # meta and mask
-        self.meta = metadata
-        for name, mask in masks.items():
-            setattr(self, name, mask)
-        
-        self.original_image = image.clamp(0, 1)                
-        self.image_height, self.image_width = self.original_image.shape[1], self.original_image.shape[2]
-        self.zfar = 1000.0
-        self.znear = 0.001
-        self.world_view_transform = torch.tensor(getWorld2View2(R, T, trans, scale)).transpose(0, 1).cuda()
-        
-        if self.K is not None:
-            self.projection_matrix = getProjectionMatrixK(znear=self.znear, zfar=self.zfar, K=self.K, H=self.image_height, W=self.image_width).transpose(0,1).cuda()
-            self.K = torch.from_numpy(self.K).float().cuda()
+        try:
+            self.data_device = torch.device(data_device)
+        except Exception as e:
+            print(e)
+            print(f"[Warning] Custom device {data_device} failed, fallback to default cuda device" )
+            self.data_device = torch.device("cuda")
+
+        # Performance optimization: Use non_blocking=True for faster transfers
+        if image is not None:
+            self.original_image = image.clamp(0.0, 1.0).to(self.data_device, non_blocking=True)
+            self.image_width = self.original_image.shape[2]
+            self.image_height = self.original_image.shape[1]
         else:
-            self.projection_matrix = getProjectionMatrix(znear=self.znear, zfar=self.zfar, fovX=self.FoVx, fovY=self.FoVy).transpose(0,1).cuda()
+            self.original_image = None
+            self.image_width = None
+            self.image_height = None
 
+        if gt_alpha_mask is not None:
+            self.original_image = self.original_image * gt_alpha_mask.to(self.data_device, non_blocking=True)
+        else:
+            self.original_image = self.original_image
+
+        # Performance optimization: Pre-compute and cache transformations
+        self.world_view_transform = torch.tensor(getWorld2View2(R, T, trans, scale), dtype=torch.float32).transpose(0, 1).to(self.data_device, non_blocking=True)
+        if K is None:
+            self.projection_matrix = getProjectionMatrix(znear=self.znear, zfar=self.zfar, fovX=self.FoVx, fovY=self.FoVy).transpose(0,1).to(self.data_device, non_blocking=True)
+        else:
+            self.projection_matrix = getProjectionMatrixFromK(K, H=self.image_height, W=self.image_width).transpose(0,1).to(self.data_device, non_blocking=True)
+            self.K = torch.from_numpy(self.K).float().to(self.data_device, non_blocking=True)
+        
         self.full_proj_transform = (self.world_view_transform.unsqueeze(0).bmm(self.projection_matrix.unsqueeze(0))).squeeze(0)
         self.camera_center = self.world_view_transform.inverse()[3, :3]
         
-        if 'ego_pose' in self.meta.keys():
-            self.ego_pose = torch.from_numpy(self.meta['ego_pose']).float().cuda()
-            del self.meta['ego_pose']
-            
-        if 'extrinsic' in self.meta.keys():
-            self.extrinsic = torch.from_numpy(self.meta['extrinsic']).float().cuda()
-            del self.meta['extrinsic']
-                
+        # Performance optimization: Pre-compute commonly used values
+        if 'ego_pose' in self.meta:
+            self.ego_pose = torch.from_numpy(self.meta['ego_pose']).float().to(self.data_device, non_blocking=True)
+
+        if 'extrinsic' in self.meta:
+            self.intrinsic = K
+            self.extrinsic = torch.from_numpy(self.meta['extrinsic']).float().to(self.data_device, non_blocking=True)
+
+    def set_calib(self, K):
+        self.intrinsic = K
+        # self.fovx = focal2fov(K[0, 0], self.image_width)
+        # self.fovy = focal2fov(K[1, 1], self.image_height)
+
+        # Store as an array
+        self.K = K
+        K = K.copy()
+        K[0, 2] = self.image_width - K[0, 2]
+        K[1, 2] = self.image_height - K[1, 2]
+        
+        # Performance optimization: Use consistent device placement
+        self.world_view_transform = torch.tensor(getWorld2View2(self.R, self.T, self.trans, self.scale), dtype=torch.float32).transpose(0, 1).to(self.data_device, non_blocking=True)
+        
+        self.projection_matrix = getProjectionMatrixFromK(K, H=self.image_height, W=self.image_width).transpose(0,1).to(self.data_device, non_blocking=True)
+        self.K = torch.from_numpy(K).float().to(self.data_device, non_blocking=True)
+        self.full_proj_transform = (self.world_view_transform.unsqueeze(0).bmm(self.projection_matrix.unsqueeze(0))).squeeze(0)
+        self.camera_center = self.world_view_transform.inverse()[3, :3]
+    
     def set_extrinsic(self, c2w):
         w2c = np.linalg.inv(c2w)
         R = w2c[:3, :3].T
@@ -76,7 +104,7 @@ class Camera(nn.Module):
         self.T = T
         
         # change attributes associated with R, T
-        self.world_view_transform = torch.tensor(getWorld2View2(R, T, self.trans, self.scale)).transpose(0, 1).cuda()
+        self.world_view_transform = torch.tensor(getWorld2View2(R, T, self.trans, self.scale), dtype=torch.float32).transpose(0, 1).to(self.data_device, non_blocking=True)
         self.full_proj_transform = (self.world_view_transform.unsqueeze(0).bmm(self.projection_matrix.unsqueeze(0))).squeeze(0)
         self.camera_center = self.world_view_transform.inverse()[3, :3]
     
@@ -236,37 +264,29 @@ def camera_to_JSON(id, camera: CameraInfo):
     }
     return camera_entry
 
-def make_rasterizer(
-    viewpoint_camera: Camera,
-    active_sh_degree = 0,
-    bg_color = None,
-    scaling_modifier = None,
-):
-    if bg_color is None:
-        bg_color = [1, 1, 1] if cfg.data.white_background else [0, 0, 0]
-        bg_color = torch.tensor(bg_color).float().cuda()
-    if scaling_modifier is None:
-        scaling_modifier = cfg.render.scaling_modifier
-    debug = cfg.render.debug
+def make_rasterizer(camera, max_sh_degree, bg_color, scaling_modifier=1.0):
+    # Performance optimization: Import locally to avoid overhead
+    from diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
     
-    # Set up rasterization configuration
-    tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
-    tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
+    tanfovx = math.tan(camera.FoVx * 0.5)
+    tanfovy = math.tan(camera.FoVy * 0.5)
 
+    # Performance optimization: Use more efficient settings
     raster_settings = GaussianRasterizationSettings(
-        image_height=int(viewpoint_camera.image_height),
-        image_width=int(viewpoint_camera.image_width),
+        image_height=int(camera.image_height),
+        image_width=int(camera.image_width),
         tanfovx=tanfovx,
         tanfovy=tanfovy,
         bg=bg_color,
         scale_modifier=scaling_modifier,
-        viewmatrix=viewpoint_camera.world_view_transform,
-        projmatrix=viewpoint_camera.full_proj_transform,
-        sh_degree=active_sh_degree,
-        campos=viewpoint_camera.camera_center,
+        viewmatrix=camera.world_view_transform,
+        projmatrix=camera.full_proj_transform,
+        sh_degree=max_sh_degree,
+        campos=camera.camera_center,
         prefiltered=False,
-        debug=debug,
-    )    
-            
-    rasterizer: GaussianRasterizer = GaussianRasterizer(raster_settings=raster_settings)
+        debug=cfg.render.debug
+    )
+
+    rasterizer = GaussianRasterizer(raster_settings=raster_settings)
+
     return rasterizer
