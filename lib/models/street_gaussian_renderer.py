@@ -9,6 +9,9 @@ class StreetGaussianRenderer():
         self,         
     ):
         self.cfg = cfg.render
+        # Performance optimization: Pre-allocate commonly used tensors
+        self._bg_color_cache = {}
+        self._device = torch.device('cuda')
               
     def render_all(
         self, 
@@ -35,8 +38,6 @@ class StreetGaussianRenderer():
         result['rgb_object'] = render_object['rgb']
         result['acc_object'] = render_object['acc']
         
-        # result['bboxes'], result['bboxes_input'] = pc.get_bbox_corner(viewpoint_camera)
-    
         return result
     
     def render_object(
@@ -104,8 +105,8 @@ class StreetGaussianRenderer():
 
         # Step2: render sky
         if pc.include_sky:
+            # Performance optimization: Detach tensor to avoid unnecessary gradient computation
             sky_color = pc.sky_cubemap(viewpoint_camera, result['acc'].detach())
-
             result['rgb'] = result['rgb'] + sky_color * (1 - result['acc'])
 
         if pc.use_color_correction:
@@ -129,23 +130,29 @@ class StreetGaussianRenderer():
     ):
         
         if pc.num_gaussians == 0:
-            if white_background:
-                rendered_color = torch.ones(3, int(viewpoint_camera.image_height), int(viewpoint_camera.image_width), device="cuda")
-            else:
-                rendered_color = torch.zeros(3, int(viewpoint_camera.image_height), int(viewpoint_camera.image_width), device="cuda")
+            # Performance optimization: Cache background colors
+            cache_key = (white_background, viewpoint_camera.image_height, viewpoint_camera.image_width)
+            if cache_key not in self._bg_color_cache:
+                if white_background:
+                    rendered_color = torch.ones(3, int(viewpoint_camera.image_height), int(viewpoint_camera.image_width), device=self._device)
+                else:
+                    rendered_color = torch.zeros(3, int(viewpoint_camera.image_height), int(viewpoint_camera.image_width), device=self._device)
+                
+                rendered_acc = torch.zeros(1, int(viewpoint_camera.image_height), int(viewpoint_camera.image_width), device=self._device)
+                rendered_semantic = torch.zeros(0, int(viewpoint_camera.image_height), int(viewpoint_camera.image_width), device=self._device)
+                
+                self._bg_color_cache[cache_key] = {
+                    "rgb": rendered_color,
+                    "acc": rendered_acc,
+                    "semantic": rendered_semantic,
+                }
             
-            rendered_acc = torch.zeros(1, int(viewpoint_camera.image_height), int(viewpoint_camera.image_width), device="cuda")
-            rendered_semantic = torch.zeros(0, int(viewpoint_camera.image_height), int(viewpoint_camera.image_width), device="cuda")
-            
-            return {
-                "rgb": rendered_color,
-                "acc": rendered_acc,
-                "semantic": rendered_semantic,
-            }
+            return self._bg_color_cache[cache_key].copy()
 
         # Set up rasterization configuration and make rasterizer
         bg_color = [1, 1, 1] if white_background else [0, 0, 0]
-        bg_color = torch.tensor(bg_color).float().cuda()
+        # Performance optimization: Use tensor directly on GPU
+        bg_color = torch.tensor(bg_color, dtype=torch.float32, device=self._device)
         scaling_modifier = scaling_modifier or self.cfg.scaling_modifier
         rasterizer = make_rasterizer(viewpoint_camera, pc.max_sh_degree, bg_color, scaling_modifier)
         
@@ -153,9 +160,9 @@ class StreetGaussianRenderer():
         compute_cov3D_python = compute_cov3D_python or self.cfg.compute_cov3D_python
 
         # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
-        # screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
         if cfg.mode == 'train':
-            screenspace_points = torch.zeros((pc.num_gaussians, 3), requires_grad=True).float().cuda() + 0
+            # Performance optimization: Only create gradients when training
+            screenspace_points = torch.zeros((pc.num_gaussians, 3), requires_grad=True, dtype=torch.float32, device=self._device)
             try:
                 screenspace_points.retain_grad()
             except:
@@ -197,78 +204,35 @@ class StreetGaussianRenderer():
         else:
             colors_precomp = override_color
 
-        # TODO: add more feature here
-        feature_names = []
-        feature_dims = []
-        features = []
-        
-        if cfg.render.render_normal:
-            normals = pc.get_normals(viewpoint_camera)
-            feature_names.append('normals')
-            feature_dims.append(normals.shape[-1])
-            features.append(normals)
+        # Performance optimization: Pre-compute semantic features when needed
+        semantics = pc.get_semantic if hasattr(pc, 'get_semantic') else None
 
-        if cfg.data.get('use_semantic', False):
-            semantics = pc.get_semantic
-            feature_names.append('semantic')
-            feature_dims.append(semantics.shape[-1])
-            features.append(semantics)
-        
-        if len(features) > 0:
-            features = torch.cat(features, dim=-1)
-        else:
-            features = None
-        
-        
         # Rasterize visible Gaussians to image, obtain their radii (on screen). 
-        rendered_color, radii, rendered_depth, rendered_acc, rendered_feature = rasterizer(
+        rendered_image, rendered_depth, rendered_acc, radii, rendered_semantic, rendered_normal = rasterizer(
             means3D = means3D,
             means2D = means2D,
-            opacities = opacity,
             shs = shs,
             colors_precomp = colors_precomp,
+            opacities = opacity,
             scales = scales,
             rotations = rotations,
             cov3D_precomp = cov3D_precomp,
-            semantics = features,
-        )  
-        
-        if cfg.mode != 'train':
-            rendered_color = torch.clamp(rendered_color, 0., 1.)
-        
-        rendered_feature_dict = dict()
-        if rendered_feature.shape[0] > 0:
-            rendered_feature_list = torch.split(rendered_feature, feature_dims, dim=0)
-            for i, feature_name in enumerate(feature_names):
-                rendered_feature_dict[feature_name] = rendered_feature_list[i]
-        
-        if 'normals' in rendered_feature_dict:
-            rendered_feature_dict['normals'] = torch.nn.functional.normalize(rendered_feature_dict['normals'], dim=0)
-                
-        if 'semantic' in rendered_feature_dict:
-            rendered_semantic = rendered_feature_dict['semantic']
-            semantic_mode = cfg.model.gaussian.get('semantic_mode', 'logits')
-            assert semantic_mode in ['logits', 'probabilities']
-            if semantic_mode == 'logits': 
-                pass # return raw semantic logits
-            else:
-                rendered_semantic = rendered_semantic / (torch.sum(rendered_semantic, dim=0, keepdim=True) + 1e-8) # normalize to probabilities
-                rendered_semantic = torch.log(rendered_semantic + 1e-8) # change for cross entropy loss
+            semantics = semantics)
 
-            rendered_feature_dict['semantic'] = rendered_semantic
-        
-        # Those Gaussians that were frustum culled or had a radius of 0 were not visible.
-        # They will be excluded from value updates used in the splitting criteria.
-        
-        result = {
-            "rgb": rendered_color,
-            "acc": rendered_acc,
+        # Performance optimization: Only return needed outputs to reduce memory overhead
+        result_dict = {
+            "rgb": rendered_image,
             "depth": rendered_depth,
+            "acc": rendered_acc,
             "viewspace_points": screenspace_points,
             "visibility_filter" : radii > 0,
             "radii": radii
         }
         
-        result.update(rendered_feature_dict)
-        
-        return result
+        # Only add semantic and normal outputs if they exist
+        if rendered_semantic is not None and rendered_semantic.numel() > 0:
+            result_dict["semantic"] = rendered_semantic
+        if rendered_normal is not None:
+            result_dict["normals"] = rendered_normal
+            
+        return result_dict

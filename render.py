@@ -22,20 +22,27 @@ def render_sets():
         scene = Scene(gaussians=gaussians, dataset=dataset)
         renderer = StreetGaussianRenderer()
 
+        # Performance optimization: Only measure times when needed
+        measure_times = getattr(cfg.eval, 'measure_times', False)
         times = []
+        
         if not cfg.eval.skip_train:
             save_dir = os.path.join(cfg.model_path, 'train', "ours_{}".format(scene.loaded_iter))
             visualizer = Visualizer(save_dir)
             cameras = scene.getTrainCameras()
             for idx, camera in enumerate(tqdm(cameras, desc="Rendering Training View")):
                 
-                torch.cuda.synchronize()
-                start_time = time.time()
+                # Performance optimization: Only sync and time when measurement is enabled
+                if measure_times:
+                    torch.cuda.synchronize()
+                    start_time = time.time()
+                
                 result = renderer.render(camera, gaussians)
                 
-                torch.cuda.synchronize()
-                end_time = time.time()
-                times.append((end_time - start_time) * 1000)
+                if measure_times:
+                    torch.cuda.synchronize()
+                    end_time = time.time()
+                    times.append((end_time - start_time) * 1000)
                 
                 visualizer.visualize(result, camera)
 
@@ -45,19 +52,25 @@ def render_sets():
             cameras =  scene.getTestCameras()
             for idx, camera in enumerate(tqdm(cameras, desc="Rendering Testing View")):
                 
-                torch.cuda.synchronize()
-                start_time = time.time()
+                # Performance optimization: Only sync and time when measurement is enabled
+                if measure_times:
+                    torch.cuda.synchronize()
+                    start_time = time.time()
                 
                 result = renderer.render(camera, gaussians)
-                                
-                torch.cuda.synchronize()
-                end_time = time.time()
-                times.append((end_time - start_time) * 1000)
+                
+                if measure_times:
+                    torch.cuda.synchronize()
+                    end_time = time.time()
+                    times.append((end_time - start_time) * 1000)
                 
                 visualizer.visualize(result, camera)
-        
-        print(times)        
-        print('average rendering time: ', sum(times[1:]) / len(times[1:]))
+                    
+        # Performance optimization: Only print timing info when measured
+        if measure_times and times:
+            print(f"Average rendering time: {sum(times) / len(times):.2f} ms")
+            print(f"Min rendering time: {min(times):.2f} ms")
+            print(f"Max rendering time: {max(times):.2f} ms")
                 
 def render_trajectory():
     cfg.render.save_image = False

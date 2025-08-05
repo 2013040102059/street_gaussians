@@ -1,0 +1,126 @@
+# Performance Optimized Configuration for Street Gaussians
+# This configuration enables all performance optimizations
+
+# Dataset Configuration
+data:
+  source_path: ""
+  model_path: ""
+  images: "images"
+  resolution: -1
+  white_background: false
+  eval: false
+  sh_degree: 3
+  convert_SHs_python: false
+  compute_cov3D_python: false
+  debug: false
+  use_semantic: false
+  # Performance: Enable non-blocking transfers
+  non_blocking_transfers: true
+
+# Model Configuration  
+model:
+  gaussian:
+    sh_degree: 3
+    sh_degree_background: 3
+    sh_degree_sky: 1
+    sh_degree_obj: 3
+    fourier_dim: 1
+    semantic_mode: "logits"
+    flip_prob: 0.0
+  
+  nsg:
+    include_bkgd: true
+    include_obj: true  
+    include_sky: false
+    
+  use_color_correction: false
+  use_pose_correction: false
+
+# Training Configuration
+train:
+  iterations: 30000
+  # Performance: Disable timing by default for better performance
+  enable_timing: false
+  # Performance: Reduce checkpoint frequency
+  checkpoint_iterations: [7000, 15000, 30000]
+  save_iterations: [7000, 15000, 30000]
+  test_iterations: [7000, 15000, 30000]
+  debug_from: -1
+
+# Optimization Configuration
+optim:
+  # Performance: Enable Automatic Mixed Precision
+  use_amp: true
+  
+  # Learning rates
+  lambda_l1: 1.0
+  lambda_dssim: 0.2
+  lambda_sky: 0.0
+  lambda_semantic: 0.0
+  lambda_reg: 0.0
+  lambda_depth_lidar: 0.0
+  lambda_color_correction: 0.0
+  lambda_pose_correction: 0.0
+  lambda_scale_flatten: 0.0
+  lambda_opacity_sparse: 0.0
+  lambda_normal_mono: 0.0
+  
+  # Densification parameters - Performance optimized
+  densify_from_iter: 500
+  densify_until_iter: 15000
+  densification_interval: 100
+  opacity_reset_interval: 3000
+  densify_grad_threshold: 0.0002
+  min_opacity: 0.005
+  
+  # Sky loss scale
+  lambda_sky_scale: []
+
+# Rendering Configuration
+render:
+  # Performance: Disable debug mode
+  debug: false
+  
+  # Performance: Use optimized settings
+  convert_SHs_python: false
+  compute_cov3D_python: false
+  scaling_modifier: 1.0
+  
+  # Performance: Enable image/video saving selectively
+  save_image: true
+  save_video: false
+  
+  # Performance: Enable normal rendering only when needed
+  render_normal: false
+
+# Evaluation Configuration  
+eval:
+  skip_train: false
+  skip_test: false
+  # Performance: Disable timing measurement by default
+  measure_times: false
+
+# Task and experiment naming
+task: "street_gaussians"
+exp_name: "performance_optimized"
+mode: "train"
+
+# Performance: GPU memory optimization
+gpu:
+  # Enable memory efficient attention if available
+  memory_efficient: true
+  # Use gradient checkpointing for large models
+  gradient_checkpointing: false
+  # Optimize CUDA kernel selection
+  optimize_kernels: true
+
+# Performance: Data loading optimizations
+dataloader:
+  # Number of worker processes for data loading
+  num_workers: 4
+  # Enable pinned memory for faster GPU transfers
+  pin_memory: true
+  # Prefetch factor for data loading
+  prefetch_factor: 2
+  # Enable persistent workers
+  persistent_workers: true
